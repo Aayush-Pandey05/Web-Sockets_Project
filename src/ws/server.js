@@ -1,160 +1,112 @@
 import { WebSocket, WebSocketServer } from "ws";
-import { wsArcjet } from "../arcjet.js";
 
-// we will be adding a pub sub mechanism so that the broadcast of any particular sport event (like a goal in a football match) will be sent only to the clients who are interested in that match. For that we will maintain a map of matchId to set of websocket connections. Whenever there is an update for a particular match, we will broadcast the update only to the clients who are subscribed to that match.
-
-const matchSubscribers = new Map();
-
-function subscribe(matchId, socket){
-    if(!matchSubscribers.has(matchId)){
-        matchSubscribers.set(matchId, new Set());
-    }
-
-    matchSubscribers.get(matchId).add(socket);
+function sendJson(socket, payload) {
+  if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(payload));
 }
 
-function unsubscribe(matchId, socket){
-    const subscribers = matchSubscribers.get(matchId);
-    if(!subscribers) return;
-
-    subscribers.delete(socket);
-
-    if(subscribers.size === 0){
-        matchSubscribers.delete(matchId);
-    }
+function broadcast(clients, payload) {
+  if (!clients?.size) return;
+  const message = JSON.stringify(payload);
+  for (const client of clients) {
+    if (client.readyState === WebSocket.OPEN) client.send(message);
+  }
 }
 
-function cleanupSubscriptions(socket){
-    for(const matchId of socket.subscriptions){
-        unsubscribe(matchId, socket);
-    }
-}
+export function attachWebSocketServer(server, protection) {
+  const wss = new WebSocketServer({
+    noServer: true,
+    path: "/ws",
+    maxPayload: 1024 * 1024,
+  });
+  const subscribers = new Map();
 
-function sendJson(socket, payload){
-    if(socket.readyState !== WebSocket.OPEN) return;
-    socket.send(JSON.stringify(payload));
-}
+  server.on("upgrade", async (req, socket, head) => {
+    // A client can disconnect while the upgrade decision is pending.
+    const onError = () => socket.destroy();
+    socket.on("error", onError);
+    const reject = (status) =>
+      socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\n\r\n`);
 
-function broadcastToAll(wss, payload){  
-    for (const client of wss.clients) {  
-        if (client.readyState !== WebSocket.OPEN) continue;  
-        client.send(JSON.stringify(payload));  
-    }  
-}  
-
-function broadcastToMatch(matchId, payload){
-    const subscribers = matchSubscribers.get(matchId);
-    if(!subscribers || subscribers.size === 0) return;
-
-    const message = JSON.stringify(payload);
-
-    for(const client of subscribers){
-        if(client.readyState === WebSocket.OPEN) {
-            client.send(message);
-        }
-    }
-}
-
-function handleMessage(socket, data){
-    let message;
-
+    if (req.url.split("?")[0] !== "/ws") return reject("404 Not Found");
     try {
-        message = JSON.parse(data.toString());
-    } catch {
-        sendJson(socket, {type: 'error', message: 'Invalid JSON'});
+      const decision = await protection.protect(req);
+      if (decision.isDenied()) {
+        return reject(decision.reason.isRateLimit() ? "429 Too Many Requests" : "403 Forbidden");
+      }
+    } catch (error) {
+      console.error("WS upgrade protection error", error);
+      return reject("500 Internal Server Error");
     }
 
-    if(message?.type === "subscribe" && Number.isInteger(message.matchId)){
-        subscribe(message.matchId, socket);
-        socket.subscriptions.add(message.matchId);
-        sendJson(socket, {type: 'subscribed', matchId: message.matchId});
+    if (socket.destroyed) return;
+    socket.removeListener("error", onError);
+    wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws, req));
+  });
+
+  wss.on("connection", (socket) => {
+    const subscriptions = new Set();
+    function unsubscribe(matchId) {
+      const clients = subscribers.get(matchId);
+      clients?.delete(socket);
+      if (clients?.size === 0) subscribers.delete(matchId);
+      subscriptions.delete(matchId);
     }
 
-    if(message?.type === "unsubscribe" && Number.isInteger(message.matchId)){
-        unsubscribe(message.matchId, socket);
-        socket.subscriptions.delete(message.matchId);
-        sendJson(socket, {type: 'unsubscribed', matchId: message.matchId});
-    }
-}
-
-
-export function attachWebSocketServer(server){ // we will use the same server to handle the rest apis as well as websocket requests 
-    const wss = new WebSocketServer({ noServer: true, path: '/ws', maxPayload: 1024 * 1024 });
-    
-    server.on('upgrade', async (req, socket, head) => {
-        const { pathname } = new URL(req.url, `http://${req.headers.host}`);
-
-        if (pathname !== '/ws') {
-            return;
-        }
-
-        if (wsArcjet) {
-            try {
-                const decision = await wsArcjet.protect(req);
-
-                if (decision.isDenied()) {
-                    if (decision.reason.isRateLimit()) {
-                        socket.write('HTTP/1.1 429 Too Many Requests\r\n\r\n');
-                    } else {
-                        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
-                    }
-                    socket.destroy();
-                    return;
-                }
-            } catch (e) {
-                console.error('WS upgrade protection error', e);
-                socket.write('HTTP/1.1 500 Internal Server Error\r\n\r\n');
-                socket.destroy();
-                return;
-            }
-        }
-
-        wss.handleUpgrade(req, socket, head, (ws) => {
-            wss.emit('connection', ws, req);
-        });
+    socket.isAlive = true;
+    socket.on("pong", () => { socket.isAlive = true; });
+    socket.on("error", () => socket.terminate());
+    socket.on("close", () => {
+      for (const id of subscriptions) unsubscribe(id);
     });
+    socket.on("message", (data) => {
+      let command;
+      try {
+        command = JSON.parse(data.toString());
+      } catch {
+        return sendJson(socket, { type: "error", message: "Invalid JSON" });
+      }
 
-     wss.on('connection', async (socket, req) => {
+      const { type, matchId } = command ?? {};
+      if (type !== "subscribe" && type !== "unsubscribe") {
+        return sendJson(socket, { type: "error", message: "Unknown command" });
+      }
+      if (!Number.isSafeInteger(matchId) || matchId <= 0) {
+        return sendJson(socket, { type: "error", message: "Invalid matchId" });
+      }
 
-        socket.isAlive = true;
-        socket.on('pong', () => { socket.isAlive = true; });
-
-        socket.subscriptions = new Set();
-
-        sendJson(socket, { type: 'welcome' });
-
-        socket.on('message', (data) => {
-            handleMessage(socket, data);
-        });
-
-        socket.on('error',()=>{
-            socket.terminate();
-        });
-
-        socket.on('close', () => {
-            cleanupSubscriptions(socket);
-        })
-
-        socket.on('error', console.error);
+      if (type === "subscribe") {
+        if (!subscribers.has(matchId)) subscribers.set(matchId, new Set());
+        subscribers.get(matchId).add(socket);
+        subscriptions.add(matchId);
+        sendJson(socket, { type: "subscribed", matchId });
+      } else {
+        unsubscribe(matchId);
+        sendJson(socket, { type: "unsubscribed", matchId });
+      }
     });
+    sendJson(socket, { type: "welcome" });
+  });
 
-    const interval = setInterval(() => {
-        wss.clients.forEach((ws) => {
-            if (ws.isAlive === false) return ws.terminate();
-
-            ws.isAlive = false;
-            ws.ping();
-        })}, 30000);
-
-    wss.on('close', () => clearInterval(interval));
-
-    function broadcastMatchCreated(match){
-        broadcastToAll(wss, { type: 'match_created', data: match });
+  const interval = setInterval(() => {
+    for (const socket of wss.clients) {
+      if (!socket.isAlive) {
+        socket.terminate();
+        continue;
+      }
+      socket.isAlive = false;
+      socket.ping();
     }
+  }, 30_000);
 
-    function broadcastCommentary(matchId, comment){
-        broadcastToMatch(matchId, { type: 'commentary', data: comment });
-    }
+  server.once("close", () => wss.close());
+  wss.once("close", () => clearInterval(interval));
 
-    return { broadcastMatchCreated, broadcastCommentary};
+  return {
+    broadcastMatchCreated(match) {
+      broadcast(wss.clients, { type: "match_created", data: match });
+    },
+    broadcastCommentary(matchId, comment) {
+      broadcast(subscribers.get(matchId), { type: "commentary", data: comment });
+    },
+  };
 }

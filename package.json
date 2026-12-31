@@ -1,18 +1,19 @@
 {
   "name": "websocket",
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "description": "Real-time sports broadcasting backend for match announcements and per-match play-by-play over WebSockets.",
+  "main": "src/index.js",
   "scripts": {
     "dev": "node --watch src/index.js",
     "start": "node src/index.js",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
     "db:studio": "drizzle-kit studio",
-    "db:demo": "node src/db-crud.js"
+    "test": "node --test",
+    "demo": "node examples/broadcast.js"
   },
-  "keywords": [],
-  "author": "",
+  "keywords": ["sports", "websocket", "play-by-play", "postgresql"],
+  "author": "Aayush-Pandey05",
   "license": "ISC",
   "type": "module",
   "dependencies": {
